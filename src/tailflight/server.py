@@ -16,8 +16,9 @@ from typing import List, Optional
 
 from . import tailscale
 
-# What this tool's server has in its command line (so `stop` never touches anyone else's).
-MARKERS = ("tailflight",)
+# What this tool's server has in its command line (so `stop` never touches anyone else's): it is started with
+# `from tailflight.server import main`. A bare "tailflight" would also match any program run from a folder of that name.
+MARKERS = ("tailflight.server",)
 
 
 def make_handler(directory: str):
@@ -74,7 +75,7 @@ def run(directory: str, port: int, expire_seconds: float = 0, tailscale_path: Op
         timer.daemon = True
         timer.start()
     try:
-        server.serve_forever()
+        server.serve_forever(poll_interval=0.05)
     finally:
         server.server_close()
         if pid_file:
@@ -126,6 +127,13 @@ def start(directory: Path, port: int, expire_seconds: float, tailscale_path: Opt
                        "See %s." % (port, log_file))
 
 
+def _output(argv: List[str]) -> str:
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def stop(port: int, pid_file: Path) -> None:
     """Stops this tool's server: the one in the pid file, and anything on the port that is one of ours (a worktree and the main
     checkout share the port, and each keeps its own pid file)."""
@@ -136,15 +144,25 @@ def stop(port: int, pid_file: Path) -> None:
         except ValueError:
             pass
         pid_file.unlink(missing_ok=True)
-    listening = subprocess.run(["lsof", "-nP", "-tiTCP:%d" % port, "-sTCP:LISTEN"], capture_output=True, text=True).stdout.split()
-    for pid in listening:
-        command = subprocess.run(["ps", "-o", "command=", "-p", pid], capture_output=True, text=True).stdout
-        if any(marker in command for marker in MARKERS):
+    for pid in _output(["lsof", "-nP", "-tiTCP:%d" % port, "-sTCP:LISTEN"]).split():
+        if any(marker in _output(["ps", "-o", "command=", "-p", pid]) for marker in MARKERS):
             pids.append(int(pid))
     for pid in set(pids):
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
             pass
-    if pids:
-        time.sleep(0.3)
+    # Until they are gone, so what comes next (a server on the same port, say) finds the port free.
+    deadline = time.time() + 5
+    while any(_alive(pid) for pid in set(pids)) and time.time() < deadline:
+        time.sleep(0.05)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass
+    return True

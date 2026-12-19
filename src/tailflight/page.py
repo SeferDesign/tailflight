@@ -1,4 +1,4 @@
-"""The install page the iPhone shows, and the manifest iOS reads when you tap Install."""
+"""The install page the iPhone or iPad shows, and the manifest iOS reads when you tap Install."""
 from __future__ import annotations
 
 import plistlib
@@ -8,19 +8,19 @@ from typing import List, Optional
 
 DEFAULT_STEPS = [
     "Keep Tailscale on. The build can only be reached from your tailnet.",
-    "Open this page in Safari. iOS only installs an app from a link opened there.",
-    "Tap <b>Install</b>, then <b>Install</b> again on the prompt iOS shows.",
+    "Open this page in Safari. An app can only be installed from a link opened there.",
+    "Tap <b>Install</b>, then <b>Install</b> again on the prompt that appears.",
     "Watch the app's icon on your Home Screen: it shows the progress, and the app closes when the install is done.",
     "Open the app. The first launch of the new build says what it updated to.",
 ]
 
 HELP = [
     ("Install does nothing, or cannot connect",
-     "Tailscale is off on this phone, or the computer that sent the build is asleep, offline or has stopped serving it "
+     "Tailscale is off on this device, or the computer that sent the build is asleep, offline or has stopped serving it "
      "(it does after a few minutes, unless it was sent to stay up). Turn Tailscale on, or send the build again."),
     ("It says the app cannot be installed",
-     "A development build installs only on phones registered with its developer account. Install it once from Xcode "
-     "to register this phone."),
+     "A development build installs only on devices registered with its developer account. Install it once from Xcode "
+     "to register this device."),
     ("The app will not open",
      "If iOS says the developer is untrusted, go to Settings, General, VPN &amp; Device Management and trust it. "
      "A development build also stops opening when its profile runs out (a year), so send a new build then."),
@@ -134,7 +134,7 @@ PAGE = """<!doctype html>
 </div>
 </main>
 <script>
-  // Shown in this phone's own time zone, with how long ago it was built.
+  // Shown in this device's own time zone, with how long ago it was built.
   (function () {{
     var el = document.getElementById("built"), then = new Date(el.getAttribute("datetime"));
     if (isNaN(then)) return;

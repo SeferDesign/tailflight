@@ -1,6 +1,6 @@
 # tailflight
 
-Install an iOS build on your iPhone over Tailscale. Give it a built `.app` or an `.ipa`; it serves an install page on your tailnet, and you tap Install in Safari.
+Install an iOS build on your iPhone or iPad over Tailscale. Give it a built `.app` or an `.ipa`; it serves an install page on your tailnet, and you tap Install in Safari.
 
 ```sh
 tailflight publish --app build/Debug-iphoneos/MyApp.app
@@ -9,7 +9,7 @@ tailflight publish --app build/Debug-iphoneos/MyApp.app
 ```
 Serving the build on your tailnet for 10 minutes.
 
-  Open https://my-mac.my-tailnet.ts.net:38443 on the iPhone (Tailscale on) and tap Install.
+  Open https://my-mac.my-tailnet.ts.net:38443 on the iPhone or iPad (Tailscale on) and tap Install.
 ```
 
 The page shows the app's name and icon, version, build number, when it was built, an Install button and short instructions.
@@ -20,7 +20,9 @@ The page shows the app's name and icon, version, build number, when it was built
 
 - macOS. Python 3.9+, which pipx and uv find or fetch for you. There are no Python dependencies.
 - Tailscale on the Mac, with HTTPS certificates turned on (admin console, DNS).
-- A build signed for over-the-air install: development (the phone is registered to your developer account) or ad hoc.
+- A build for an iPhone or iPad, signed for over-the-air install: development (the device is registered to your developer account) or ad hoc. A simulator build, or one with no provisioning profile in it, is caught before it is sent.
+
+Mac apps are not supported. iOS installs over the air from a link in Safari, and macOS has no such thing: a Mac app is shared as a `.app`, `.pkg` or `.dmg`, and an iOS app on a Mac comes from the App Store. A Mac build is refused with a message saying so.
 
 ## Install
 
@@ -73,6 +75,8 @@ Put a `tailflight.json` in the repo root. Flags override it, and paths in it are
 }
 ```
 
+Every option can be a key: its flag with underscores. They are `app`, `ipa`, `title`, `icon`, `app_version`, `build`, `built_at`, `bundle_id`, `steps` (a list, for `--step`), `minutes`, `on_ready`, `out`, `port` and `local_port`. A key that is not one of these is reported and ignored.
+
 Then the build script only needs to build and call:
 
 ```sh
@@ -101,6 +105,10 @@ In `--out`: `index.html`, `manifest.plist`, the `.ipa`, the icon, and `latest.js
 The server also answers `/status.json` with `{"ipa_downloads": n}`. The count goes up when iOS fetches the IPA, which is the moment someone taps Install on its prompt. An app can poll `latest.json` to learn a newer build is waiting, and `/status.json` to know the install has started. A UTC timestamp (`date -u +%y%m%d%H%M`) makes a good build number, since a larger number is then a newer build.
 
 Files are served by a small local server with Tailscale's HTTPS in front, because the Tailscale app is sandboxed and can't read your folders. That server stops itself when the time is up. `tailflight stop` ends it early and clears the Tailscale setting for the port.
+
+### Who can reach it
+
+Tailscale's `serve`, never `funnel`: nothing is on the public internet. But "your tailnet" is every device and person your Tailscale access controls let reach this Mac, not only your iPhone or iPad. On a shared tailnet that can include teammates, and anyone who can open the page can download the build. A development build can carry staging addresses and keys, so on a tailnet you share, restrict who can reach this Mac in your [access controls](https://tailscale.com/kb/1018/acls), or keep `--minutes` short.
 
 ## Development
 

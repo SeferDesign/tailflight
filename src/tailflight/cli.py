@@ -16,6 +16,11 @@ from . import __version__, bundle, page, server, tailscale
 
 CONFIG_NAME = "tailflight.json"
 DEFAULTS = {"out": "build/ota", "port": 38443, "local_port": 38444, "minutes": 10}
+# The keys a config file may have: each option's flag with underscores (`--local-port` is `local_port`). `version` is the older
+# name of `app_version`, still read.
+CONFIG_KEYS = ("app", "ipa", "title", "icon", "app_version", "build", "built_at", "bundle_id", "steps", "minutes", "on_ready", "out",
+               "port", "local_port")
+LEGACY_KEYS = {"app_version": "version"}
 
 
 class UsageError(Exception):
@@ -26,13 +31,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.run(args)
-    except (UsageError, bundle.BundleError, tailscale.TailscaleError, RuntimeError, subprocess.CalledProcessError) as e:
+    except (UsageError, bundle.BundleError, tailscale.TailscaleError, RuntimeError, subprocess.SubprocessError) as e:
         print("tailflight: %s" % e, file=sys.stderr)
         return 64 if isinstance(e, UsageError) else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="tailflight", description="Send an iOS build to your iPhone over your Tailscale network.")
+    p = argparse.ArgumentParser(prog="tailflight", description="Send an iOS build to your iPhone or iPad over your Tailscale network.")
     p.add_argument("--version", action="version", version="tailflight " + __version__)
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -46,17 +51,17 @@ def build_parser() -> argparse.ArgumentParser:
                          description="Stages the build (an .app is zipped into an IPA), writes the install page and manifest, and "
                                      "serves them on your tailnet. Without --app or --ipa it serves the last build again.")
     src = pub.add_mutually_exclusive_group()
-    src.add_argument("--app", help="a built .app for iOS to zip into an IPA")
+    src.add_argument("--app", help="a .app built for an iPhone or iPad, to zip into an IPA")
     src.add_argument("--ipa", help="an IPA to serve")
     pub.add_argument("--title", help="the app's name on the page (default: from the app)")
     pub.add_argument("--icon", help="the app's icon, an SVG or a PNG (default: the largest icon in the app)")
-    pub.add_argument("--app-version", dest="version", metavar="VERSION", help="the version to show (default: from the app)")
+    pub.add_argument("--app-version", dest="app_version", metavar="VERSION", help="the version to show (default: from the app)")
     pub.add_argument("--build", help="the build number (default: from the app)")
     pub.add_argument("--built-at", help="when it was built, UTC like 2026-12-19T18:13:00Z (default: now)")
     pub.add_argument("--bundle-id", help="default: from the app")
     pub.add_argument("--step", action="append", dest="steps", help="a line of the page's instructions; repeat for each (replaces the defaults)")
     pub.add_argument("--minutes", type=float, help="serve for this long, 0 for until stopped (default %d; each send starts it again)" % DEFAULTS["minutes"])
-    pub.add_argument("--on-ready", help="a shell command to run once it is up (a push to the phone, say), with TAILFLIGHT_URL, "
+    pub.add_argument("--on-ready", help="a shell command to run once it is up (a push to your device, say), with TAILFLIGHT_URL, "
                                         "_INSTALL_LINK, _TITLE, _VERSION and _BUILD set; its failure never fails the send")
     pub.add_argument("--no-serve", action="store_true", help="skip Tailscale: serve on 127.0.0.1 only (to look at the page or test)")
     pub.add_argument("--url", help="with --no-serve, the address the page and manifest name (default http://127.0.0.1:<local port>)")
@@ -84,6 +89,11 @@ class Options:
                 self.data = json.loads(config.read_text())
             except ValueError as e:
                 raise UsageError("%s is not valid JSON: %s" % (config, e))
+            if not isinstance(self.data, dict):
+                raise UsageError("%s must hold a JSON object." % config)
+            known = set(CONFIG_KEYS) | set(LEGACY_KEYS.values())
+            for key in sorted(set(self.data) - known):
+                print("tailflight: ignoring %r in %s: not an option. The keys are %s." % (key, config, ", ".join(CONFIG_KEYS)), file=sys.stderr)
         elif args.config:
             raise UsageError("No config file at %s." % config)
 
@@ -91,7 +101,17 @@ class Options:
         value = getattr(self.args, name, None)
         if value is None:
             value = self.data.get(name)
+        if value is None and name in LEGACY_KEYS:
+            value = self.data.get(LEGACY_KEYS[name])
         return default if value is None else value
+
+    def number(self, name: str, flag: str):
+        """A number from the flag or the config file, or a usage error (a config file can hold anything)."""
+        value = self.get(name, DEFAULTS[name])
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            raise UsageError("%s must be a number, not %r." % (flag, value))
 
     def path(self, name: str, default: Optional[str] = None) -> Optional[Path]:
         flag = getattr(self.args, name, None)
@@ -104,8 +124,8 @@ class Options:
 class Paths:
     def __init__(self, o: Options):
         self.out = o.path("out", DEFAULTS["out"])
-        self.port = int(o.get("port", DEFAULTS["port"]))
-        self.local_port = int(o.get("local_port", DEFAULTS["local_port"]))
+        self.port = int(o.number("port", "--port"))
+        self.local_port = int(o.number("local_port", "--local-port"))
         if self.port == 443:
             # 443 is the tailnet name's default HTTPS port, which anything else already served with `tailscale serve` may be using.
             # This never takes it over (not to serve, and not to turn off on stop).
@@ -124,7 +144,7 @@ class Paths:
 def publish(args: argparse.Namespace) -> int:
     o = Options(args)
     paths = Paths(o)
-    minutes = float(o.get("minutes", DEFAULTS["minutes"]))
+    minutes = o.number("minutes", "--minutes")
     if minutes < 0:
         raise UsageError("--minutes must be a number of minutes (0 keeps it up until you stop it).")
 
@@ -152,7 +172,7 @@ def publish(args: argparse.Namespace) -> int:
     duration = " for %g minutes" % minutes if minutes > 0 else ""
     print("Serving the build on your tailnet%s." % duration if ts else "Serving the build on %s%s." % (url, duration))
     print()
-    print("  Open %s on the iPhone%s and tap Install." % (url, " (Tailscale on)" if ts else ""))
+    print("  Open %s on the iPhone or iPad%s and tap Install." % (url, " (Tailscale on)" if ts else ""))
     sys.stdout.flush()
 
     command = o.get("on_ready")
@@ -173,9 +193,12 @@ def stop(args: argparse.Namespace) -> int:
         ts = tailscale.find()
     except tailscale.TailscaleError:
         pass
-    tailscale.unserve(ts, paths.port)
+    cleared = tailscale.unserve(ts, paths.port)
     server.stop(paths.local_port, paths.pid_file)
     print("Stopped serving on port %d." % paths.port)
+    if not cleared:
+        print("tailflight: could not clear Tailscale's setting for port %d. Run `tailscale serve status` to check it." % paths.port,
+              file=sys.stderr)
     return 0
 
 
@@ -185,7 +208,7 @@ def status(args: argparse.Namespace) -> int:
     print(tailscale.status(ts))
     latest = paths.out / "latest.json"
     if latest.exists():
-        print("\nLatest build:\n%s\n\nOpen https://%s:%d on the iPhone." % (latest.read_text().strip(), tailscale.host(ts), paths.port))
+        print("\nLatest build:\n%s\n\nOpen https://%s:%d on the iPhone or iPad." % (latest.read_text().strip(), tailscale.host(ts), paths.port))
     return 0
 
 
@@ -197,13 +220,19 @@ def safe(text: str) -> str:
 
 
 def stage(o: Options, paths: Paths, app: Optional[Path], ipa: Optional[Path]) -> None:
-    """Puts the build in `out` in one step (the old one goes in the same move), so a phone that is installing never sees half of two."""
+    """Puts the build in `out` by renaming a finished folder into place (the old one is renamed away just before), so a device that is
+    installing never sees half of two. A request in the instant between the two renames gets a 404, and a failure puts the old one back."""
     source = app or ipa
     if not source or not source.exists():
         raise UsageError("%s does not exist." % source)
+    if app and app.is_dir() and (app / "Contents" / "Info.plist").exists():
+        # A Mac app keeps its files in Contents/; an iPhone or iPad app has them loose.
+        raise UsageError("%s is a Mac app. Only iPhones and iPads install over the air from a page like this one." % app)
     if app and not (app.is_dir() and (app / "Info.plist").exists()):
         raise UsageError("%s is not a built .app (no Info.plist in it)." % app)
     info = bundle.read_bundle(source)
+    for warning in bundle.check_installable(info):
+        print("tailflight: warning: %s" % warning, file=sys.stderr)
     title = o.get("title") or info.title
     build = str(o.get("build") or info.build)
     bundle_id = o.get("bundle_id") or info.bundle_id
@@ -227,14 +256,19 @@ def stage(o: Options, paths: Paths, app: Optional[Path], ipa: Optional[Path]) ->
         else:
             shutil.copy2(ipa, staging / ipa_name)
         icon, touch = stage_icon(staging, o.path("icon"), info.icon)
-        meta = {"version": o.get("version") or info.short_version, "build": build, "short_version": info.short_version,
+        meta = {"version": o.get("app_version") or info.short_version, "build": build, "short_version": info.short_version,
                 "bundle_id": bundle_id, "built_at": built_at, "title": title, "ipa": ipa_name, "icon": icon, "touch_icon": touch}
         (staging / "latest.json").write_text(json.dumps(meta) + "\n")
         old = paths.out.parent / (paths.out.name + ".old")
         shutil.rmtree(old, ignore_errors=True)
         if paths.out.exists():
             paths.out.rename(old)
-        staging.rename(paths.out)
+        try:
+            staging.rename(paths.out)
+        except OSError:
+            if old.exists() and not paths.out.exists():
+                old.rename(paths.out)
+            raise
         shutil.rmtree(old, ignore_errors=True)
     finally:
         shutil.rmtree(staging, ignore_errors=True)

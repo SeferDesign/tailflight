@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tailflight"
-version = "0.1.0"
-description = "Install an iOS build on your iPhone over Tailscale."
+dynamic = ["version"]
+description = "Install an iOS build on your iPhone or iPad over Tailscale."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
@@ -13,6 +13,9 @@ dependencies = []
 
 [project.scripts]
 tailflight = "tailflight.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "tailflight.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]

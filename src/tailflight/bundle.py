@@ -11,7 +11,7 @@ import zlib
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -23,6 +23,8 @@ class Bundle:
     short_version: str
     build: str
     icon: Optional[bytes] = None  # a PNG, ready for a browser
+    platforms: Tuple[str, ...] = ()  # CFBundleSupportedPlatforms: "iPhoneOS", "iPhoneSimulator", "MacOSX"...
+    has_profile: bool = False  # whether the app carries the provisioning profile iOS checks on install
 
 
 class BundleError(Exception):
@@ -60,17 +62,37 @@ def _bundle(read: Callable[[str], bytes], names: List[str]) -> Bundle:
         short_version=str(info.get("CFBundleShortVersionString") or ""),
         build=str(info.get("CFBundleVersion") or ""),
         icon=icon,
+        platforms=tuple(str(p) for p in (info.get("CFBundleSupportedPlatforms") or [])),
+        has_profile="embedded.mobileprovision" in names,
     )
 
 
+def check_installable(info: Bundle) -> List[str]:
+    """Refuses a build that can never be installed from the page, and returns warnings for one that probably cannot.
+
+    The page installs over the air (an `itms-services` link), which only iPhones and iPads do: not a simulator, a Mac or a TV."""
+    if info.platforms and "iPhoneOS" not in info.platforms:
+        if "iPhoneSimulator" in info.platforms:
+            raise BundleError("This is a build for the iOS Simulator, which a device cannot install. Build for a device "
+                              "(the folder is usually Debug-iphoneos or Release-iphoneos, not ...-iphonesimulator).")
+        if "MacOSX" in info.platforms:
+            raise BundleError("This is a Mac app. Only iPhones and iPads install over the air from a page like this one.")
+        raise BundleError("This build is for %s, not for an iPhone or iPad." % ", ".join(info.platforms))
+    if not info.has_profile:
+        return ["There is no embedded.mobileprovision in the app, so it is not signed for installing on a device (development, "
+                "ad hoc or enterprise). iOS will most likely say it cannot be installed."]
+    return []
+
+
 def make_ipa(app: Path, dest: Path) -> None:
-    """An IPA is the app in a Payload folder, zipped. `zip -y` keeps symlinks and permissions, which a Python zip would not."""
+    """An IPA is the app in a Payload folder, zipped. `zip -y` keeps symlinks and permissions, which a Python zip would not.
+    `-1` (fast deflate) takes under half the time of the default for a build about 8% bigger."""
     with tempfile.TemporaryDirectory() as work:
         payload = Path(work) / "Payload"
         payload.mkdir()
         shutil.copytree(app, payload / app.name, symlinks=True)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["/usr/bin/zip", "-qry", str(dest.resolve()), "Payload"], cwd=work, check=True)
+        subprocess.run(["/usr/bin/zip", "-qry1", str(dest.resolve()), "Payload"], cwd=work, check=True)
 
 
 # --- The app's own icon -------------------------------------------------------------------------------------------------

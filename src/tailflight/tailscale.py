@@ -8,6 +8,7 @@ import subprocess
 from typing import Optional
 
 APP_STORE_BUILD = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+TIMEOUT = 30  # seconds. `tailscale serve` waits for you when your tailnet has not enabled Serve yet; this never waits with it.
 
 
 class TailscaleError(Exception):
@@ -22,12 +23,28 @@ def find() -> str:
     return path
 
 
+def _run(argv, what: str) -> "subprocess.CompletedProcess[str]":
+    """Runs a tailscale command, never for longer than TIMEOUT, and says what to do if it stalls."""
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired as e:
+        out = "\n".join(_text(x) for x in (e.stdout, e.stderr) if x).strip()
+        raise TailscaleError("%s did not finish in %d seconds.%s If Tailscale is asking for something (for example to enable "
+                             "Serve for your tailnet), run `%s` in a terminal and follow what it says."
+                             % (what, TIMEOUT, (" It said: %s." % out) if out else "", " ".join(argv[:3])))
+    except OSError as e:
+        raise TailscaleError("Could not run %s: %s" % (argv[0], e))
+
+
+def _text(value) -> str:
+    return value.decode(errors="replace") if isinstance(value, bytes) else str(value)
+
+
 def host(tailscale: str) -> str:
     """This computer's name on the tailnet, e.g. my-mac.my-tailnet.ts.net."""
     try:
-        done = subprocess.run([tailscale, "status", "--json"], capture_output=True, text=True, timeout=20)
-        domains = json.loads(done.stdout).get("CertDomains") or []
-    except (OSError, subprocess.SubprocessError, ValueError):
+        domains = json.loads(_run([tailscale, "status", "--json"], "tailscale status").stdout).get("CertDomains") or []
+    except (TailscaleError, ValueError):
         domains = []
     if not domains:
         raise TailscaleError("Tailscale is not connected, or HTTPS certificates are off for your tailnet "
@@ -38,17 +55,21 @@ def host(tailscale: str) -> str:
 def serve(tailscale: str, https_port: int, local_port: int) -> None:
     """HTTPS on the tailnet name (a real certificate, which Safari needs for an install link) in front of the local server.
     Tailnet only: `serve`, never `funnel`. Running it again with the same port replaces the earlier setting."""
-    done = subprocess.run([tailscale, "serve", "--bg", "--https=%d" % https_port, "http://127.0.0.1:%d" % local_port],
-                          capture_output=True, text=True)
+    done = _run([tailscale, "serve", "--bg", "--https=%d" % https_port, "http://127.0.0.1:%d" % local_port], "tailscale serve")
     if done.returncode != 0:
         raise TailscaleError("tailscale serve failed: %s" % (done.stderr.strip() or done.stdout.strip()))
 
 
-def unserve(tailscale: Optional[str], https_port: int) -> None:
-    if tailscale:
-        subprocess.run([tailscale, "serve", "--https=%d" % https_port, "off"], capture_output=True)
+def unserve(tailscale: Optional[str], https_port: int) -> bool:
+    """Turns the port off. False if that could not be done (it is also what runs when the time is up, so it never raises)."""
+    if not tailscale:
+        return True
+    try:
+        return _run([tailscale, "serve", "--https=%d" % https_port, "off"], "tailscale serve off").returncode == 0
+    except TailscaleError:
+        return False
 
 
 def status(tailscale: str) -> str:
-    done = subprocess.run([tailscale, "serve", "status"], capture_output=True, text=True)
+    done = _run([tailscale, "serve", "status"], "tailscale serve status")
     return (done.stdout or done.stderr).strip()
