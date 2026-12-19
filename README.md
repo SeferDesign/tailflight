@@ -16,17 +16,23 @@ The page shows the app's name and icon, version, build number, when it was built
 
 ## Requirements
 
-- macOS with Python 3.9+. There are no Python dependencies.
+- macOS. Python 3.9+, which pipx and uv find or fetch for you. There are no Python dependencies.
 - Tailscale on the Mac, with HTTPS certificates turned on (admin console, DNS).
 - A build signed for over-the-air install: development (the phone is registered to your developer account) or ad hoc.
 
 ## Install
 
+With [pipx](https://pipx.pypa.io) or [uv](https://docs.astral.sh/uv/). Either gives it its own environment and Python, so it doesn't depend on whatever `python3` is first on your PATH.
+
 ```sh
 pipx install git+https://github.com/SeferDesign/tailflight
+# or
+uv tool install git+https://github.com/SeferDesign/tailflight
 ```
 
-Or clone it and run `make install`, which links `bin/tailflight` into `~/.local/bin`.
+Upgrade with `pipx upgrade tailflight` or `uv tool upgrade tailflight`.
+
+To work on it, clone the repo and run `make install`, which does the same as an editable install from the checkout.
 
 ## Usage
 
