@@ -1,0 +1,150 @@
+"""The small web server on 127.0.0.1 that `tailscale serve` puts HTTPS in front of (the Tailscale app is sandboxed, so it cannot
+read your folders itself). It runs on its own, counts downloads of the IPA, and stops serving after a time."""
+from __future__ import annotations
+
+import functools
+import http.server
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import List, Optional
+
+from . import tailscale
+
+# What this tool's server has in its command line (so `stop` never touches anyone else's).
+MARKERS = ("tailflight",)
+
+
+def make_handler(directory: str):
+    downloads = {"ipa": 0}
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        # iOS wants the manifest served as XML, which http.server does not know for .plist.
+        extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map,
+                          ".plist": "text/xml", ".ipa": "application/octet-stream", ".svg": "image/svg+xml"}
+
+        def end_headers(self):
+            # A page and its build details are never worth keeping: the next send replaces them.
+            if not self.path.split("?")[0].endswith((".ipa", ".png", ".svg")):
+                self.send_header("Cache-Control", "no-store")
+            super().end_headers()
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            if path == "/status.json":
+                # Which the app reads to tell you the install has started once you tap Install on iOS's prompt.
+                body = json.dumps({"ipa_downloads": downloads["ipa"]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path.endswith(".ipa"):
+                downloads["ipa"] += 1
+            super().do_GET()
+
+        def log_message(self, fmt, *args):
+            sys.stderr.write("%s - %s\n" % (self.log_date_time_string(), fmt % args))
+
+    return functools.partial(Handler, directory=directory)
+
+
+def run(directory: str, port: int, expire_seconds: float = 0, tailscale_path: Optional[str] = None, https_port: int = 0,
+        pid_file: Optional[str] = None) -> None:
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), make_handler(directory))
+
+    def finish(*_):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    def expire():
+        # It is on your tailnet for as long as it is served, and nobody needs a build for long.
+        if https_port:
+            tailscale.unserve(tailscale_path, https_port)
+        finish()
+
+    signal.signal(signal.SIGTERM, finish)
+    if expire_seconds > 0:
+        timer = threading.Timer(expire_seconds, expire)
+        timer.daemon = True
+        timer.start()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        if pid_file:
+            try:
+                if Path(pid_file).read_text().strip() == str(os.getpid()):
+                    os.remove(pid_file)
+            except OSError:
+                pass
+
+
+def main(argv: List[str]) -> int:
+    import argparse
+    p = argparse.ArgumentParser(prog="tailflight-server")
+    p.add_argument("directory")
+    p.add_argument("port", type=int)
+    p.add_argument("--expire-seconds", type=float, default=0)
+    p.add_argument("--tailscale")
+    p.add_argument("--https-port", type=int, default=0)
+    p.add_argument("--pid-file")
+    a = p.parse_args(argv)
+    run(a.directory, a.port, a.expire_seconds, a.tailscale, a.https_port, a.pid_file)
+    return 0
+
+
+def start(directory: Path, port: int, expire_seconds: float, tailscale_path: Optional[str], https_port: int,
+          pid_file: Path, log_file: Path) -> None:
+    """Starts a server that outlives this command, and waits until it answers."""
+    import socket
+    package_parent = str(Path(__file__).resolve().parent.parent)
+    code = "import sys; sys.path.insert(0, %r); from tailflight.server import main; sys.exit(main(sys.argv[1:]))" % package_parent
+    argv = [sys.executable, "-c", code, str(directory), str(port), "--expire-seconds", str(expire_seconds),
+            "--pid-file", str(pid_file)]
+    if tailscale_path and https_port:
+        argv += ["--tailscale", tailscale_path, "--https-port", str(https_port)]
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_file, "wb") as log:
+        proc = subprocess.Popen(argv, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+    pid_file.write_text("%d\n" % proc.pid)
+    for _ in range(40):
+        if proc.poll() is not None:
+            break
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+            return
+        except OSError:
+            time.sleep(0.1)
+    pid_file.unlink(missing_ok=True)
+    raise RuntimeError("The local server did not start: something else may be using port %d (set --local-port to another). "
+                       "See %s." % (port, log_file))
+
+
+def stop(port: int, pid_file: Path) -> None:
+    """Stops this tool's server: the one in the pid file, and anything on the port that is one of ours (a worktree and the main
+    checkout share the port, and each keeps its own pid file)."""
+    pids = []
+    if pid_file.exists():
+        try:
+            pids.append(int(pid_file.read_text().strip()))
+        except ValueError:
+            pass
+        pid_file.unlink(missing_ok=True)
+    listening = subprocess.run(["lsof", "-nP", "-tiTCP:%d" % port, "-sTCP:LISTEN"], capture_output=True, text=True).stdout.split()
+    for pid in listening:
+        command = subprocess.run(["ps", "-o", "command=", "-p", pid], capture_output=True, text=True).stdout
+        if any(marker in command for marker in MARKERS):
+            pids.append(int(pid))
+    for pid in set(pids):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    if pids:
+        time.sleep(0.3)
