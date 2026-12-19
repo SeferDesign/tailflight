@@ -14,6 +14,8 @@ Serving the build on your tailnet for 10 minutes.
 
 The page shows the app's name and icon, version, build number, when it was built, an Install button and short instructions.
 
+<p align="center"><img src="docs/install-page.png" alt="The install page on an iPhone: a placeholder app icon, its name, version and build, an Install button, and numbered steps" width="300"></p>
+
 ## Requirements
 
 - macOS. Python 3.9+, which pipx and uv find or fetch for you. There are no Python dependencies.
