@@ -228,6 +228,48 @@ class PublishTests(unittest.TestCase):
             self.assertEqual(done.returncode, 64)
             self.assertIn("--minutes must be a number", done.stderr)
 
+    def test_re_serving_refuses_options_that_describe_a_build_it_is_not_sending(self):
+        with tempfile.TemporaryDirectory() as d:
+            done = self.run_cli("publish", "--no-serve", "--out", str(Path(d) / "ota"), "--build", "7", "--bundle-id", "x")
+            self.assertEqual(done.returncode, 64)
+            self.assertIn("--build, --bundle-id", done.stderr)
+            self.assertIn("give --app or --ipa", done.stderr)
+
+    def test_status_says_whether_it_is_serving_and_for_how_long(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            make_ipa(d / "Demo.ipa", png(2, 2, [(9, 9, 9, 255)] * 4))
+            port = free_port()
+            common = ["--out", str(d / "ota"), "--local-port", str(port)]
+            self.assertIn("Not serving", self.run_cli("status", *common).stdout)  # needs neither Tailscale nor a build
+            try:
+                self.assertEqual(self.run_cli("publish", "--no-serve", *common, "--ipa", str(d / "Demo.ipa"), "--minutes", "5").returncode, 0)
+                done = self.run_cli("status", *common)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("Serving until", done.stdout)
+                self.assertIn("minutes left", done.stdout)
+                self.assertIn("Open http://127.0.0.1:%d" % port, done.stdout)
+                self.assertIn("Latest build: Demo 1.2 (build 2612190013)", done.stdout)
+            finally:
+                self.run_cli("stop", *common)
+            self.assertIn("Not serving", self.run_cli("status", *common).stdout)
+            self.assertIn("Latest build", self.run_cli("status", *common).stdout, "the files stay after stop")
+
+    def test_two_apps_with_out_folders_in_one_parent_keep_their_own_servers(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            make_ipa(d / "Demo.ipa", png(2, 2, [(9, 9, 9, 255)] * 4))
+            a, b = free_port(), free_port()
+            send = lambda name, port: self.run_cli("publish", "--no-serve", "--ipa", str(d / "Demo.ipa"), "--minutes", "1",
+                                                   "--out", str(d / name), "--local-port", str(port))
+            try:
+                self.assertEqual(send("ota-a", a).returncode, 0)
+                self.assertEqual(send("ota-b", b).returncode, 0)
+                self.assertTrue(reachable(a) and reachable(b), "sending B must not stop A")
+            finally:
+                self.run_cli("stop", "--out", str(d / "ota-a"), "--local-port", str(a))
+                self.run_cli("stop", "--out", str(d / "ota-b"), "--local-port", str(b))
+
     def test_refuses_443_and_nothing_to_serve(self):
         self.assertEqual(self.run_cli("publish", "--no-serve", "--port", "443").returncode, 64)
         with tempfile.TemporaryDirectory() as d:
@@ -391,6 +433,20 @@ class TailscaleTests(unittest.TestCase):
             server.stop(port, Path(d) / "pid")
             time.sleep(0.5)
             self.assertTrue(reachable(port), "a server that is not ours must be left alone")
+
+    def test_stop_never_kills_a_process_that_only_has_a_recorded_pid(self):
+        """After a crash or reboot the state file names a number that now belongs to some other program."""
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d) / "state.json"
+            other = subprocess.Popen(["sleep", "30"])
+            self.addCleanup(other.wait)
+            self.addCleanup(other.kill)
+            state.write_text(json.dumps({"pid": other.pid, "port": free_port(), "url": "x", "expires": 0}))
+            server.stop(free_port(), state)
+            time.sleep(0.3)
+            self.assertIsNone(other.poll(), "a process that is not our server must be left alone")
+            self.assertFalse(state.exists())
+            self.assertIsNone(server.running(state))
 
 
 if __name__ == "__main__":

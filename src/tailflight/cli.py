@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -134,8 +135,9 @@ class Paths:
         for n in (self.port, self.local_port):
             if not 0 < n < 65536:
                 raise UsageError("Ports are numbers from 1 to 65535.")
-        self.pid_file = self.out.parent / "ota-server.pid"
-        self.log_file = self.out.parent / "ota-server.log"
+        # One of each per local port, so two apps whose `out` folders share a parent never touch each other's server.
+        self.state_file = self.out.parent / ("ota-server-%d.json" % self.local_port)
+        self.log_file = self.out.parent / ("ota-server-%d.log" % self.local_port)
 
 
 # --- Commands -----------------------------------------------------------------------------------------------------------
@@ -148,6 +150,14 @@ def publish(args: argparse.Namespace) -> int:
     if minutes < 0:
         raise UsageError("--minutes must be a number of minutes (0 keeps it up until you stop it).")
 
+    app, ipa = o.path("app"), o.path("ipa")
+    if not (app or ipa):
+        # Serving the last build again changes nothing about it, so these would be accepted and dropped.
+        ignored = [flag for flag, name in (("--app-version", "app_version"), ("--build", "build"), ("--bundle-id", "bundle_id"),
+                                           ("--built-at", "built_at")) if getattr(args, name) is not None]
+        if ignored:
+            raise UsageError("%s describe a build being sent, and nothing is being sent: give --app or --ipa too." % ", ".join(ignored))
+
     ts, url = None, None
     if args.no_serve:
         url = (args.url or "http://127.0.0.1:%d" % paths.local_port).rstrip("/")
@@ -155,7 +165,6 @@ def publish(args: argparse.Namespace) -> int:
         ts = tailscale.find()
         url = "https://%s:%d" % (tailscale.host(ts), paths.port)
 
-    app, ipa = o.path("app"), o.path("ipa")
     if app or ipa:
         stage(o, paths, app, ipa)
     elif args.icon:
@@ -164,8 +173,8 @@ def publish(args: argparse.Namespace) -> int:
     write_site(paths.out, url, meta, o.get("steps"), o.get("title"))
 
     # Started afresh on every send (a briefly unavailable page is fine), so it is always this version of the tool, with a fresh clock.
-    server.stop(paths.local_port, paths.pid_file)
-    server.start(paths.out, paths.local_port, minutes * 60, ts, paths.port, paths.pid_file, paths.log_file)
+    server.stop(paths.local_port, paths.state_file)
+    server.start(paths.out, paths.local_port, minutes * 60, ts, paths.port, paths.state_file, paths.log_file, url)
     if ts:
         tailscale.serve(ts, paths.port, paths.local_port)
 
@@ -194,7 +203,7 @@ def stop(args: argparse.Namespace) -> int:
     except tailscale.TailscaleError:
         pass
     cleared = tailscale.unserve(ts, paths.port)
-    server.stop(paths.local_port, paths.pid_file)
+    server.stop(paths.local_port, paths.state_file)
     print("Stopped serving on port %d." % paths.port)
     if not cleared:
         print("tailflight: could not clear Tailscale's setting for port %d. Run `tailscale serve status` to check it." % paths.port,
@@ -204,11 +213,24 @@ def stop(args: argparse.Namespace) -> int:
 
 def status(args: argparse.Namespace) -> int:
     paths = Paths(Options(args))
-    ts = tailscale.find()
-    print(tailscale.status(ts))
-    latest = paths.out / "latest.json"
-    if latest.exists():
-        print("\nLatest build:\n%s\n\nOpen https://%s:%d on the iPhone or iPad." % (latest.read_text().strip(), tailscale.host(ts), paths.port))
+    state = server.running(paths.state_file)
+    if state:
+        expires = state.get("expires") or 0
+        if expires:
+            left = max(1, int((expires - time.time() + 59) // 60))
+            print("Serving until %s (%d minute%s left)." % (time.strftime("%H:%M", time.localtime(expires)), left, "" if left == 1 else "s"))
+        else:
+            print("Serving until you run `tailflight stop`.")
+        print("  Open %s on the iPhone or iPad." % state.get("url", "http://127.0.0.1:%d" % paths.local_port))
+    else:
+        print("Not serving. `tailflight publish` serves the last build again.")
+    try:
+        meta = read_latest(paths.out)
+    except UsageError:
+        return 0
+    version = meta.get("version") or "?"
+    print("\nLatest build: %s %s (build %s), built %s, in %s." % (meta["title"] or "App", version, meta.get("build", "?"),
+                                                              meta.get("built_at", "?"), paths.out))
     return 0
 
 

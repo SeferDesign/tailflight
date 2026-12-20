@@ -57,7 +57,7 @@ def make_handler(directory: str):
 
 
 def run(directory: str, port: int, expire_seconds: float = 0, tailscale_path: Optional[str] = None, https_port: int = 0,
-        pid_file: Optional[str] = None) -> None:
+        state_file: Optional[str] = None) -> None:
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), make_handler(directory))
 
     def finish(*_):
@@ -78,12 +78,8 @@ def run(directory: str, port: int, expire_seconds: float = 0, tailscale_path: Op
         server.serve_forever(poll_interval=0.05)
     finally:
         server.server_close()
-        if pid_file:
-            try:
-                if Path(pid_file).read_text().strip() == str(os.getpid()):
-                    os.remove(pid_file)
-            except OSError:
-                pass
+        if state_file and read_state(Path(state_file)).get("pid") == os.getpid():
+            Path(state_file).unlink(missing_ok=True)
 
 
 def main(argv: List[str]) -> int:
@@ -94,26 +90,27 @@ def main(argv: List[str]) -> int:
     p.add_argument("--expire-seconds", type=float, default=0)
     p.add_argument("--tailscale")
     p.add_argument("--https-port", type=int, default=0)
-    p.add_argument("--pid-file")
+    p.add_argument("--state-file")
     a = p.parse_args(argv)
-    run(a.directory, a.port, a.expire_seconds, a.tailscale, a.https_port, a.pid_file)
+    run(a.directory, a.port, a.expire_seconds, a.tailscale, a.https_port, a.state_file)
     return 0
 
 
 def start(directory: Path, port: int, expire_seconds: float, tailscale_path: Optional[str], https_port: int,
-          pid_file: Path, log_file: Path) -> None:
-    """Starts a server that outlives this command, and waits until it answers."""
+          state_file: Path, log_file: Path, url: str) -> None:
+    """Starts a server that outlives this command, and waits until it answers. `state_file` records what `status` and `stop` need."""
     import socket
     package_parent = str(Path(__file__).resolve().parent.parent)
     code = "import sys; sys.path.insert(0, %r); from tailflight.server import main; sys.exit(main(sys.argv[1:]))" % package_parent
     argv = [sys.executable, "-c", code, str(directory), str(port), "--expire-seconds", str(expire_seconds),
-            "--pid-file", str(pid_file)]
+            "--state-file", str(state_file)]
     if tailscale_path and https_port:
         argv += ["--tailscale", tailscale_path, "--https-port", str(https_port)]
     log_file.parent.mkdir(parents=True, exist_ok=True)
     with open(log_file, "wb") as log:
         proc = subprocess.Popen(argv, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
-    pid_file.write_text("%d\n" % proc.pid)
+    state_file.write_text(json.dumps({"pid": proc.pid, "port": port, "url": url,
+                                      "expires": time.time() + expire_seconds if expire_seconds > 0 else 0}) + "\n")
     for _ in range(40):
         if proc.poll() is not None:
             break
@@ -122,9 +119,25 @@ def start(directory: Path, port: int, expire_seconds: float, tailscale_path: Opt
             return
         except OSError:
             time.sleep(0.1)
-    pid_file.unlink(missing_ok=True)
+    state_file.unlink(missing_ok=True)
     raise RuntimeError("The local server did not start: something else may be using port %d (set --local-port to another). "
                        "See %s." % (port, log_file))
+
+
+def read_state(state_file: Path) -> dict:
+    """What `start` recorded, or {} if there is nothing usable."""
+    try:
+        state = json.loads(state_file.read_text())
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def running(state_file: Path) -> Optional[dict]:
+    """The recorded state if the server it names is still running, else None."""
+    state = read_state(state_file)
+    pid = state.get("pid")
+    return state if isinstance(pid, int) and _is_ours(pid) else None
 
 
 def _output(argv: List[str]) -> str:
@@ -134,27 +147,31 @@ def _output(argv: List[str]) -> str:
         return ""
 
 
-def stop(port: int, pid_file: Path) -> None:
-    """Stops this tool's server: the one in the pid file, and anything on the port that is one of ours (a worktree and the main
-    checkout share the port, and each keeps its own pid file)."""
-    pids = []
-    if pid_file.exists():
-        try:
-            pids.append(int(pid_file.read_text().strip()))
-        except ValueError:
-            pass
-        pid_file.unlink(missing_ok=True)
-    for pid in _output(["lsof", "-nP", "-tiTCP:%d" % port, "-sTCP:LISTEN"]).split():
-        if any(marker in _output(["ps", "-o", "command=", "-p", pid]) for marker in MARKERS):
-            pids.append(int(pid))
-    for pid in set(pids):
+def _is_ours(pid: int) -> bool:
+    """Whether the process is one of this tool's servers. A recorded PID alone is not enough: after a crash or a reboot the number
+    can belong to any program."""
+    command = _output(["ps", "-o", "command=", "-p", str(pid)])
+    return any(marker in command for marker in MARKERS)
+
+
+def stop(port: int, state_file: Path) -> None:
+    """Stops this tool's server: the one in the state file, and anything on the port that is one of ours (a worktree and the main
+    checkout share the port, and each keeps its own state file). Never a process that is not ours."""
+    pids = set()
+    pid = read_state(state_file).get("pid")
+    if isinstance(pid, int):
+        pids.add(pid)
+    state_file.unlink(missing_ok=True)
+    pids.update(int(p) for p in _output(["lsof", "-nP", "-tiTCP:%d" % port, "-sTCP:LISTEN"]).split())
+    pids = {p for p in pids if _is_ours(p)}
+    for pid in pids:
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
             pass
     # Until they are gone, so what comes next (a server on the same port, say) finds the port free.
     deadline = time.time() + 5
-    while any(_alive(pid) for pid in set(pids)) and time.time() < deadline:
+    while any(_alive(pid) for pid in pids) and time.time() < deadline:
         time.sleep(0.05)
 
 

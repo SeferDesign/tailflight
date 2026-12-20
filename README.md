@@ -46,7 +46,9 @@ tailflight status
 tailflight stop
 ```
 
-With neither `--app` nor `--ipa`, `publish` serves the last build again. Run `tailflight publish --help` for every option.
+With neither `--app` nor `--ipa`, `publish` serves the last build again. `--title`, `--icon` and `--step` still apply then; the options that describe a build (`--app-version`, `--build`, `--bundle-id`, `--built-at`) are refused, since nothing is being sent.
+
+`status` says whether it is serving, until when and at what address, and shows the latest build. Run `tailflight publish --help` for every option.
 
 | Option | |
 |---|---|
@@ -61,6 +63,8 @@ With neither `--app` nor `--ipa`, `publish` serves the last build again. Run `ta
 | `--local-port` | Local server behind it. Default 38444. |
 | `--on-ready "cmd"` | Run a command once it's up. See below. |
 | `--no-serve` | Skip Tailscale and serve on 127.0.0.1, to look at the page. |
+| `--url` | With `--no-serve`, the address the page and manifest name. Default `http://127.0.0.1:<local port>`. |
+| `--config` | A JSON file of options. Default: `tailflight.json` in this folder, if there is one. See below. |
 
 ## Using it from another repo
 

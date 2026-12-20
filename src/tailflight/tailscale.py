@@ -69,7 +69,3 @@ def unserve(tailscale: Optional[str], https_port: int) -> bool:
     except TailscaleError:
         return False
 
-
-def status(tailscale: str) -> str:
-    done = _run([tailscale, "serve", "status"], "tailscale serve status")
-    return (done.stdout or done.stderr).strip()
