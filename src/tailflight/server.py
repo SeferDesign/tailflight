@@ -75,7 +75,7 @@ def run(directory: str, port: int, expire_seconds: float = 0, tailscale_path: Op
         timer.daemon = True
         timer.start()
     try:
-        server.serve_forever(poll_interval=0.05)
+        server.serve_forever(poll_interval=0.5)
     finally:
         server.server_close()
         if state_file and read_state(Path(state_file)).get("pid") == os.getpid():
