@@ -100,6 +100,15 @@ def start(directory: Path, port: int, expire_seconds: float, tailscale_path: Opt
           state_file: Path, log_file: Path, url: str) -> None:
     """Starts a server that outlives this command, and waits until it answers. `state_file` records what `status` and `stop` need."""
     import socket
+    busy = ("The local server did not start: something else may be using port %d (set --local-port to another). "
+            "See %s." % (port, log_file))
+    # Checked first: a connection alone cannot tell our server from another that already has the port.
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            raise RuntimeError(busy)
     package_parent = str(Path(__file__).resolve().parent.parent)
     code = "import sys; sys.path.insert(0, %r); from tailflight.server import main; sys.exit(main(sys.argv[1:]))" % package_parent
     argv = [sys.executable, "-c", code, str(directory), str(port), "--expire-seconds", str(expire_seconds),
@@ -120,8 +129,7 @@ def start(directory: Path, port: int, expire_seconds: float, tailscale_path: Opt
         except OSError:
             time.sleep(0.1)
     state_file.unlink(missing_ok=True)
-    raise RuntimeError("The local server did not start: something else may be using port %d (set --local-port to another). "
-                       "See %s." % (port, log_file))
+    raise RuntimeError(busy)
 
 
 def read_state(state_file: Path) -> dict:

@@ -8,7 +8,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -32,7 +34,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.run(args)
-    except (UsageError, bundle.BundleError, tailscale.TailscaleError, RuntimeError, subprocess.SubprocessError) as e:
+    except (UsageError, bundle.BundleError, tailscale.TailscaleError, RuntimeError, OSError, zipfile.BadZipFile,
+            subprocess.SubprocessError) as e:
         print("tailflight: %s" % e, file=sys.stderr)
         return 64 if isinstance(e, UsageError) else 1
 
@@ -150,13 +153,22 @@ def publish(args: argparse.Namespace) -> int:
     if minutes < 0:
         raise UsageError("--minutes must be a number of minutes (0 keeps it up until you stop it).")
 
-    app, ipa = o.path("app"), o.path("ipa")
+    steps = o.get("steps")
+    if steps is not None and not (isinstance(steps, list) and all(isinstance(s, str) for s in steps)):
+        raise UsageError("steps must be a list of strings, not %r." % (steps,))
+
+    # A build named by a flag replaces whichever the config file names.
+    flagged = bool(args.app or args.ipa)
+    app = None if flagged and not args.app else o.path("app")
+    ipa = None if flagged and not args.ipa else o.path("ipa")
     if not (app or ipa):
         # Serving the last build again changes nothing about it, so these would be accepted and dropped.
         ignored = [flag for flag, name in (("--app-version", "app_version"), ("--build", "build"), ("--bundle-id", "bundle_id"),
                                            ("--built-at", "built_at")) if getattr(args, name) is not None]
         if ignored:
             raise UsageError("%s describe a build being sent, and nothing is being sent: give --app or --ipa too." % ", ".join(ignored))
+
+    check_out(paths.out)
 
     ts, url = None, None
     if args.no_serve:
@@ -167,14 +179,20 @@ def publish(args: argparse.Namespace) -> int:
 
     if app or ipa:
         stage(o, paths, app, ipa)
-    elif args.icon:
+    elif o.path("icon"):
         replace_icon(paths.out, o.path("icon"))
     meta = read_latest(paths.out)
-    write_site(paths.out, url, meta, o.get("steps"), o.get("title"))
+    write_site(paths.out, url, meta, steps, o.get("title"))
 
     # Started afresh on every send (a briefly unavailable page is fine), so it is always this version of the tool, with a fresh clock.
     server.stop(paths.local_port, paths.state_file)
-    server.start(paths.out, paths.local_port, minutes * 60, ts, paths.port, paths.state_file, paths.log_file, url)
+    try:
+        server.start(paths.out, paths.local_port, minutes * 60, ts, paths.port, paths.state_file, paths.log_file, url)
+    except RuntimeError:
+        # An earlier send's Tailscale setting must not be left pointing at whatever has the port now.
+        if ts:
+            tailscale.unserve(ts, paths.port)
+        raise
     if ts:
         tailscale.serve(ts, paths.port, paths.local_port)
 
@@ -241,6 +259,20 @@ def safe(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-")
 
 
+def check_out(out: Path) -> None:
+    """`out` is replaced and served as a whole, so it has to be new, empty or tailflight's own."""
+    if not out.exists():
+        return
+    if out.is_dir() and all(p.name == ".DS_Store" for p in out.iterdir()):
+        return
+    try:
+        meta = json.loads((out / "latest.json").read_text())
+    except (OSError, ValueError):
+        meta = None
+    if not (isinstance(meta, dict) and "build" in meta):
+        raise UsageError("%s holds something else. Point --out at a new or empty folder." % out)
+
+
 def stage(o: Options, paths: Paths, app: Optional[Path], ipa: Optional[Path]) -> None:
     """Puts the build in `out` by renaming a finished folder into place (the old one is renamed away just before), so a device that is
     installing never sees half of two. A request in the instant between the two renames gets a 404, and a failure puts the old one back."""
@@ -269,9 +301,10 @@ def stage(o: Options, paths: Paths, app: Optional[Path], ipa: Optional[Path]) ->
         raise UsageError("--built-at is a UTC time like 2026-12-19T18:13:00Z.")
 
     ipa_name = "%s-%s.ipa" % (safe(title) or "app", safe(build))
-    staging = paths.out.parent / (paths.out.name + "-staging")
-    shutil.rmtree(staging, ignore_errors=True)
-    staging.mkdir(parents=True)
+    # Fresh names, so nothing already beside `out` is ever removed.
+    paths.out.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=paths.out.name + "-staging-", dir=paths.out.parent))
+    staging.chmod(0o755)
     try:
         if app:
             bundle.make_ipa(app, staging / ipa_name)
@@ -281,19 +314,27 @@ def stage(o: Options, paths: Paths, app: Optional[Path], ipa: Optional[Path]) ->
         meta = {"version": o.get("app_version") or info.short_version, "build": build, "short_version": info.short_version,
                 "bundle_id": bundle_id, "built_at": built_at, "title": title, "ipa": ipa_name, "icon": icon, "touch_icon": touch}
         (staging / "latest.json").write_text(json.dumps(meta) + "\n")
-        old = paths.out.parent / (paths.out.name + ".old")
-        shutil.rmtree(old, ignore_errors=True)
-        if paths.out.exists():
-            paths.out.rename(old)
-        try:
-            staging.rename(paths.out)
-        except OSError:
-            if old.exists() and not paths.out.exists():
-                old.rename(paths.out)
-            raise
-        shutil.rmtree(old, ignore_errors=True)
+        swap_in(staging, paths.out)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+
+
+def swap_in(staging: Path, out: Path) -> None:
+    if not out.exists():
+        staging.rename(out)
+        return
+    old = Path(tempfile.mkdtemp(prefix=out.name + ".old-", dir=out.parent))
+    try:
+        out.rename(old)  # onto the empty folder just made
+        try:
+            staging.rename(out)
+        except OSError:
+            old.rename(out)
+            raise
+    finally:
+        # Still holding the old build only if it could not be put back: then it is kept.
+        if out.exists():
+            shutil.rmtree(old, ignore_errors=True)
 
 
 def stage_icon(folder: Path, icon: Optional[Path], from_app: Optional[bytes]):
@@ -316,6 +357,8 @@ def stage_icon(folder: Path, icon: Optional[Path], from_app: Optional[bytes]):
 
 
 def replace_icon(out: Path, icon: Optional[Path]) -> None:
+    if icon and not icon.exists():
+        raise UsageError("No icon at %s." % icon)
     meta = read_latest(out)
     for name in (meta.get("icon"), meta.get("touch_icon")):
         if name:

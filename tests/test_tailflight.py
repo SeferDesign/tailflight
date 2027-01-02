@@ -341,7 +341,7 @@ class AppFolderTests(unittest.TestCase):
             real_rename = Path.rename
 
             def rename(self, target):
-                if self.name == "ota-staging":
+                if self.name.startswith("ota-staging"):
                     raise OSError("disk says no")
                 return real_rename(self, target)
 
@@ -351,6 +351,66 @@ class AppFolderTests(unittest.TestCase):
                 cli.stage(cli.Options(args), cli.Paths(cli.Options(args)), app, None)
             self.assertIn("disk says no", str(caught.exception))
             self.assertEqual((out / "latest.json").read_text(), "old")
+
+
+class SafetyTests(unittest.TestCase):
+    def test_a_folder_holding_something_else_is_never_replaced(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            make_ipa(d / "Demo.ipa", png(2, 2, [(9, 9, 9, 255)] * 4))
+            for folder in ("build", "ota.old", "ota-staging"):
+                (d / folder).mkdir()
+                (d / folder / "keep").write_text("mine")
+            done = cli_main("publish", "--no-serve", "--ipa", str(d / "Demo.ipa"), "--out", str(d / "build"))
+            self.assertEqual(done.returncode, 64, done.stderr)
+            port = free_port()
+            common = ["--out", str(d / "ota"), "--local-port", str(port)]
+            try:
+                for _ in range(2):
+                    done = cli_main("publish", "--no-serve", "--ipa", str(d / "Demo.ipa"), "--minutes", "1", *common)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+            finally:
+                cli_main("stop", *common)
+            for folder in ("build", "ota.old", "ota-staging"):
+                self.assertEqual((d / folder / "keep").read_text(), "mine")
+
+    def test_a_busy_local_port_is_never_put_on_the_tailnet(self):
+        with tempfile.TemporaryDirectory() as d, socket.socket() as other:
+            d = Path(d)
+            other.bind(("127.0.0.1", 0))
+            other.listen()
+            fake = FakeTailscale(d)
+            make_ipa(d / "Demo.ipa", png(2, 2, [(9, 9, 9, 255)] * 4))
+            done = cli_main("publish", "--ipa", str(d / "Demo.ipa"), "--out", str(d / "ota"),
+                            "--local-port", str(other.getsockname()[1]), env=fake.env)
+            self.assertEqual(done.returncode, 1, done.stdout)
+            self.assertIn("something else may be using port", done.stderr)
+            self.assertFalse([c for c in fake.calls() if "--bg" in c])
+
+    def test_an_ipa_flag_wins_over_an_app_in_the_config_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            make_ipa(d / "Demo.ipa", png(2, 2, [(9, 9, 9, 255)] * 4))
+            port = free_port()
+            (d / "tailflight.json").write_text(json.dumps({"app": "Missing.app", "local_port": port}))
+            try:
+                done = cli_main("publish", "--no-serve", "--ipa", "Demo.ipa", "--minutes", "1", cwd=str(d))
+                self.assertEqual(done.returncode, 0, done.stderr)
+            finally:
+                cli_main("stop", cwd=str(d))
+
+    def test_bad_steps_and_a_damaged_app_are_explained(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "tailflight.json").write_text(json.dumps({"steps": "Tap Install."}))
+            done = cli_main("publish", "--no-serve", cwd=str(d))
+            self.assertEqual(done.returncode, 64)
+            self.assertIn("steps must be a list", done.stderr)
+            app = make_app(d)
+            (app / "Info.plist").write_text("<?xml version='1.0'?><plist><dict>")
+            done = cli_main("publish", "--no-serve", "--app", str(app), "--out", str(d / "ota"))
+            self.assertEqual(done.returncode, 1, done.stderr)
+            self.assertIn("Info.plist cannot be read", done.stderr)
 
 
 class FakeTailscale:
