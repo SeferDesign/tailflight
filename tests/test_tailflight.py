@@ -35,7 +35,7 @@ def cli_main(*args, cwd=None, env=None):
                           env=dict(os.environ, PYTHONPATH=str(Path(bundle.__file__).resolve().parent.parent), **(env or {})))
 
 
-def wait_until(condition, seconds=10):
+def wait_until(condition, seconds=30):
     end = time.time() + seconds
     while time.time() < end:
         if condition():

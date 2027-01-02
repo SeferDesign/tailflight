@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 import signal
+import socketserver
 import subprocess
 import sys
 import threading
@@ -56,9 +57,16 @@ def make_handler(directory: str):
     return functools.partial(Handler, directory=directory)
 
 
+class Server(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # http.server looks up the host's name here, which can take many seconds on a Mac and is never used.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def run(directory: str, port: int, expire_seconds: float = 0, tailscale_path: Optional[str] = None, https_port: int = 0,
         state_file: Optional[str] = None) -> None:
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), make_handler(directory))
+    server = Server(("127.0.0.1", port), make_handler(directory))
 
     def finish(*_):
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -120,7 +128,7 @@ def start(directory: Path, port: int, expire_seconds: float, tailscale_path: Opt
         proc = subprocess.Popen(argv, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
     state_file.write_text(json.dumps({"pid": proc.pid, "port": port, "url": url,
                                       "expires": time.time() + expire_seconds if expire_seconds > 0 else 0}) + "\n")
-    for _ in range(40):
+    for _ in range(150):
         if proc.poll() is not None:
             break
         try:
