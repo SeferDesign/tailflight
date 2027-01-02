@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 import signal
+import socketserver
 import subprocess
 import sys
 import threading
@@ -56,9 +57,16 @@ def make_handler(directory: str):
     return functools.partial(Handler, directory=directory)
 
 
+class Server(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # http.server looks up the host's name here, which can take many seconds on a Mac and is never used.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def run(directory: str, port: int, expire_seconds: float = 0, tailscale_path: Optional[str] = None, https_port: int = 0,
         state_file: Optional[str] = None) -> None:
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), make_handler(directory))
+    server = Server(("127.0.0.1", port), make_handler(directory))
 
     def finish(*_):
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -100,6 +108,15 @@ def start(directory: Path, port: int, expire_seconds: float, tailscale_path: Opt
           state_file: Path, log_file: Path, url: str) -> None:
     """Starts a server that outlives this command, and waits until it answers. `state_file` records what `status` and `stop` need."""
     import socket
+    busy = ("The local server did not start: something else may be using port %d (set --local-port to another). "
+            "See %s." % (port, log_file))
+    # Checked first: a connection alone cannot tell our server from another that already has the port.
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            raise RuntimeError(busy)
     package_parent = str(Path(__file__).resolve().parent.parent)
     code = "import sys; sys.path.insert(0, %r); from tailflight.server import main; sys.exit(main(sys.argv[1:]))" % package_parent
     argv = [sys.executable, "-c", code, str(directory), str(port), "--expire-seconds", str(expire_seconds),
@@ -111,7 +128,7 @@ def start(directory: Path, port: int, expire_seconds: float, tailscale_path: Opt
         proc = subprocess.Popen(argv, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
     state_file.write_text(json.dumps({"pid": proc.pid, "port": port, "url": url,
                                       "expires": time.time() + expire_seconds if expire_seconds > 0 else 0}) + "\n")
-    for _ in range(40):
+    for _ in range(150):
         if proc.poll() is not None:
             break
         try:
@@ -120,8 +137,7 @@ def start(directory: Path, port: int, expire_seconds: float, tailscale_path: Opt
         except OSError:
             time.sleep(0.1)
     state_file.unlink(missing_ok=True)
-    raise RuntimeError("The local server did not start: something else may be using port %d (set --local-port to another). "
-                       "See %s." % (port, log_file))
+    raise RuntimeError(busy)
 
 
 def read_state(state_file: Path) -> dict:

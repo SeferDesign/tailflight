@@ -58,7 +58,7 @@ With neither `--app` nor `--ipa`, `publish` serves the last build again. `--titl
 | `--built-at` | UTC time, `2026-12-19T18:13:00Z`. Default: now. |
 | `--step "text"` | One line of instructions. Repeat for each. Replaces the defaults. |
 | `--minutes` | How long to serve. Default 10, `0` until `stop`. Each publish restarts the clock. |
-| `--out` | Folder to serve from. Default `build/ota`. |
+| `--out` | Folder to serve from, replaced on each send, so it must be new, empty or tailflight's. Default `build/ota`. |
 | `--port` | HTTPS port on your tailnet name. Default 38443. Port 443 is refused, so it never touches anything else you serve. |
 | `--local-port` | Local server behind it. Default 38444. |
 | `--on-ready "cmd"` | Run a command once it's up. See below. |
@@ -68,7 +68,7 @@ With neither `--app` nor `--ipa`, `publish` serves the last build again. `--titl
 
 ## Using it from another repo
 
-Put a `tailflight.json` in the repo root. Flags override it, and paths in it are relative to the file.
+Put a `tailflight.json` in the repo root. Flags override it (`--app` or `--ipa` replaces either key), and paths in it are relative to the file.
 
 ```json
 {

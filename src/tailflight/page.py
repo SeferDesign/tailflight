@@ -11,7 +11,6 @@ DEFAULT_STEPS = [
     "Open this page in Safari. An app can only be installed from a link opened there.",
     "Tap <b>Install</b>, then <b>Install</b> again on the prompt that appears.",
     "Watch the app's icon on your Home Screen: it shows the progress, and the app closes when the install is done.",
-    "Open the app. The first launch of the new build says what it updated to.",
 ]
 
 HELP = [

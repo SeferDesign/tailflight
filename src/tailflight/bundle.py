@@ -50,7 +50,12 @@ def read_bundle(path: Path) -> Bundle:
 def _bundle(read: Callable[[str], bytes], names: List[str]) -> Bundle:
     if "Info.plist" not in names:
         raise BundleError("No Info.plist in the app.")
-    info = plistlib.loads(read("Info.plist"))
+    try:
+        info = plistlib.loads(read("Info.plist"))
+    except Exception as e:  # plistlib raises several kinds for a damaged file
+        raise BundleError("The app's Info.plist cannot be read: %s" % e)
+    if not isinstance(info, dict):
+        raise BundleError("The app's Info.plist cannot be read: it is not a dictionary.")
     icon = None
     try:
         icon = app_icon_png(info, names, read)
